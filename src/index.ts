@@ -88,30 +88,17 @@ class ChatGLMMonitor {
       return this.browser
     }
 
-    console.log('🔧 确保浏览器可用...')
+    console.log('🔧 正在连接到 Chrome...')
 
-    try {
-      // 尝试连接到已存在的 Chrome
-      this.browser = await puppeteer.connect({
-        browserWSEndpoint: await this.getBrowserWSEndpoint(),
-        defaultViewport: null,
-      })
-      console.log('✅ 连接到现有 Chrome')
-    } catch (connectErr) {
-      console.log('🚀 启动新 Chrome 实例...')
-      this.browser = await puppeteer.launch({
-        executablePath: '/usr/bin/google-chrome',
-        headless: false,
-        userDataDir: '/tmp/glmmcp-monitor-profile',
-        args: [
-          '--remote-debugging-port=9224',
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-        ],
-      })
-      console.log('✅ Chrome 已启动')
-    }
+    // 获取 browser WebSocket endpoint
+    const browserWSEndpoint = await this.getBrowserWSEndpoint();
+    
+    // 仅尝试连接到已存在的 Chrome（不自动启动新的）
+    this.browser = await puppeteer.connect({
+      browserWSEndpoint: browserWSEndpoint,
+      defaultViewport: null,
+    })
+    console.log('✅ 成功连接到 Chrome')
 
     // 获取或创建页面
     const pages = await this.browser.pages()
@@ -128,15 +115,58 @@ class ChatGLMMonitor {
   }
 
   private async getBrowserWSEndpoint(): Promise<string> {
-    try {
-      const fetch = require('node-fetch')
-      const response = await fetch('http://127.0.0.1:9222/json/version')
-      const data = await response.json()
-      return data.webSocketDebuggerUrl || 'ws://127.0.0.1:9222/devtools/browser/...'
-    } catch (err: any) {
-      // 尝试默认端口
-      return 'ws://127.0.0.1:9222/devtools/browser/...'
-    }
+    // 只从现有 Chrome 获取 WebSocket endpoint，不启动新的
+    const http = await import('http');
+    return new Promise((resolve, reject) => {
+      // 先尝试从 /json/version 获取 browser endpoint（更稳定）
+      http.get('http://127.0.0.1:9222/json/version', (res: any) => {
+        let data = '';
+        res.on('data', (chunk: any) => data += chunk);
+        res.on('end', () => {
+          try {
+            const versionData = JSON.parse(data);
+            if (versionData.webSocketDebuggerUrl) {
+              console.log('✅ 从 /json/version 获取 endpoint:', versionData.webSocketDebuggerUrl);
+              resolve(versionData.webSocketDebuggerUrl);
+            } else {
+              // 回退到 /json/list
+              this.getFromList(http).then(resolve).catch(reject);
+            }
+          } catch (e) {
+            // 解析失败，回退到 /json/list
+            this.getFromList(http).then(resolve).catch(reject);
+          }
+        });
+      }).on('error', (err: any) => {
+        // 连接失败，回退到 /json/list
+        this.getFromList(http).then(resolve).catch(reject);
+      });
+    });
+  }
+
+  private async getFromList(http: any): Promise<string> {
+    return new Promise((resolve, reject) => {
+      http.get('http://127.0.0.1:9222/json/list', (res: any) => {
+        let data = '';
+        res.on('data', (chunk: any) => data += chunk);
+        res.on('end', () => {
+          try {
+            const pages = JSON.parse(data);
+            if (pages && pages.length > 0 && pages[0] && pages[0].webSocketDebuggerUrl) {
+              const browserWs = pages[0].webSocketDebuggerUrl.replace('/devtools/page/', '/devtools/browser/');
+              console.log('✅ 从 /json/list 获取 endpoint:', browserWs);
+              resolve(browserWs);
+            } else {
+              reject(new Error('没有找到可用的页面。请先启动 Chrome: google-chrome --remote-debugging-port=9222 --user-data-dir=/tmp/chrome-debug https://chatglm.cn'));
+            }
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }).on('error', (err: any) => {
+        reject(new Error('无法连接到 Chrome 调试端口 9222。请先启动 Chrome:\n google-chrome --remote-debugging-port=9222 --user-data-dir=/tmp/chrome-debug https://chatglm.cn'));
+      });
+    });
   }
 
   private async navigateToChatGLM(): Promise<void> {
@@ -145,10 +175,23 @@ class ChatGLMMonitor {
 
   private async isLoggedIn(): Promise<boolean> {
     try {
-      const hasLoginBtn = await this.page.$('a[href*="login"], button:has-text("登录")')
-      return !hasLoginBtn
-    } catch {
-      return false
+      // 简化的登录检查：检查 URL 是否指向登录页
+      const url = this.page.url();
+      const isLoginPage = url.includes('/login') || url.includes('/signin') || url.includes('login?');
+      
+      if (isLoginPage) {
+        return false;
+      }
+      
+      // 额外检查：页面是否包含"智谱清言"或其他已登录的特征
+      const bodyText = await this.page.evaluate(() => document.body.innerText);
+      const hasChatGLMBrand = bodyText.includes('智谱清言') || bodyText.includes('ChatGLM');
+      
+      // 如果在 ChatGLM 主站且有品牌标识，认为已登录
+      return hasChatGLMBrand;
+    } catch (err) {
+      console.error('登录检查出错:', err);
+      return false;
     }
   }
 
@@ -208,12 +251,16 @@ class ChatGLMMonitor {
   }
 
   private async findMessageInput(): Promise<any> {
+    // 针对 ChatGLM 页面的优化选择器
     const selectors = [
+      'textarea.scroll-display-none',  // 当前页面使用的 class
       'textarea[placeholder*="输入"]',
       'textarea',
       '[contenteditable="true"]',
       '.input-area textarea',
       'div[contenteditable]',
+      '.chat-input textarea',
+      '[class*="input"] textarea',
     ]
 
     for (const selector of selectors) {
@@ -224,17 +271,37 @@ class ChatGLMMonitor {
   }
 
   private async findSendButton(): Promise<any> {
+    // ChatGLM 可能使用回车发送，但也可能有发送按钮
     const selectors = [
       'button[type="submit"]',
-      'button:has-text("发送")',
       '.send-btn',
       'button[class*="send"]',
+      'button[aria-label*="发送"]',
+      'button[title*="发送"]',
+      'button[class*="提交"]',
+      'button[class*="submit"]',
     ]
-
+    
     for (const selector of selectors) {
       const el = await this.page.$(selector)
       if (el) return el
     }
+    
+    // 查找任何可能是发送按钮的元素（包含发送/提交文本）
+    const possibleButtons = await this.page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      return buttons.find(btn => {
+        const text = (btn.textContent || '').toLowerCase();
+        return text.includes('发送') || text.includes('提交') || text.includes('send') || text.includes('submit');
+      });
+    });
+    
+    if (possibleButtons) {
+      // 通过 XPath 获取这个元素
+      const element = await this.page.$x('//button[contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "发送") or contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "提交") or contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "send") or contains(translate(text(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "submit")]');
+      if (element.length > 0) return element[0];
+    }
+    
     return null
   }
 
@@ -247,39 +314,55 @@ class ChatGLMMonitor {
     const newMessages: MessageRecord[] = []
     
     try {
-      // 获取页面上的所有消息
+      // 获取页面上的所有消息 - 针对 ChatGLM 优化
       const pageMessages = await this.page.evaluate(() => {
         const result: {text: string, type: string}[] = []
         
-        // 尝试不同的消息选择器
+        // ChatGLM 特定的消息选择器
         const selectors = [
-          '[data-message]',
+          '[class*="message-item"]',
+          '[class*="chat-item"]',
+          '[class*="bubble"]',
+          '[class*="response"]',
+          '[class*="answer"]',
+          '[class*="question"]',
           '.message',
           '.chat-message',
-          '[class*="message"]',
-          '[class*="bubble"]',
-          '.ai-message',
-          '.user-message',
+          '[data-message]',
+          '[class*="ai-message"]',
+          '[class*="user-message"]',
+          // 包含主要内容区域的元素
+          'main .content',
+          '.chat-container > *',
+          // 更通用的文本容器
+          'p', 'div[role="text"]', 'span[role="text"]',
         ]
         
         for (const selector of selectors) {
           const elements = document.querySelectorAll(selector)
           if (elements.length > 0) {
             elements.forEach(el => {
-              const text = (el as any).textContent?.trim() || ''
-              if (text && text.length > 10) { // 过滤短文本
-                const isUser = el.className?.includes('user') || el.className?.includes('right')
+              const text = (el.textContent || '').trim()
+              if (text && text.length > 5) { // 降低过滤阈值，至少5个字符
+                const className = el.className || ''
+                const isUser = className.includes('user') || className.includes('right') || className.includes('question') || className.includes('输入')
                 result.push({
                   text,
                   type: isUser ? 'user' : 'agent'
                 })
               }
             })
-            break // 找到一种有效选择器就停止
+            // 不 break，收集所有匹配的元素
           }
         }
         
-        return result
+        // 去重（基于文本内容）
+        const seen = new Set<string>()
+        return result.filter(item => {
+          if (seen.has(item.text)) return false
+          seen.add(item.text)
+          return true
+        })
       })
 
       // 找出新消息（基于长度和时间戳）
@@ -386,8 +469,12 @@ class ChatGLMMonitor {
           throw new Error('没有可用页面')
         }
 
-        // 确保在 ChatGLM 页面
-        await this.navigateToChatGLM()
+        // 检查是否在 ChatGLM 域名下，如果不是则导航
+        const currentUrl = page.url();
+        if (!currentUrl.includes('chatglm.cn')) {
+          console.log('当前不在 ChatGLM 页面，正在导航...');
+          await this.navigateToChatGLM();
+        }
 
         // 检查登录
         const loggedIn = await this.isLoggedIn()
